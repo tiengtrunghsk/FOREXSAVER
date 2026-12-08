@@ -475,26 +475,32 @@ def evaluate_news_filter(settings_dict: dict, now_ts: float | None = None, symbo
     }
 
 
-# ===== Tự động đồng bộ lịch tin (Forex Factory) =====
-# Nguồn không chính thức, có thể đổi/ngừng bất cứ lúc nào; lỗi thì giữ dữ liệu cũ.
-NEWS_FEED_URLS = (
-    "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
-    "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
-)
-NEWS_SYNC_INTERVAL_SEC = 3600       # đồng bộ định kỳ 1 giờ
-NEWS_RETRY_SEC = 600                # lỗi thì thử lại sau 10 phút
-NEWS_MIN_GAP_SEC = 300              # chặn gọi dồn (nguồn trả 429 nếu gọi dày)
-NEWS_429_BACKOFF_SEC = 3600         # bị 429 thì nghỉ 1 giờ, không bấm/thử lại dồn
-_news_blocked_until = 0.0
-NEWS_STALE_SEC = 6 * 3600
+# ===== Lịch kinh tế Finance Calendar (Free Developer) =====
+# API key chỉ nằm trong biến môi trường Render: FC_API_KEY.
+# Gói Free chỉ hỗ trợ UTC hôm nay đến hôm nay+6, tối đa 20 sự kiện.
+FC_API_KEY = os.getenv("FC_API_KEY", "").strip()
+FC_CALENDAR_URL = "https://www.financecalendar.com/wp-json/fc/v1/calendar"
+FC_ATTRIBUTION = {
+    "source": "Finance Calendar",
+    "url": "https://www.financecalendar.com",
+}
+NEWS_SYNC_HOUR = 0
+NEWS_SYNC_MINUTE = 5
+NEWS_STALE_SEC = 36 * 3600
+NEWS_MAX_ATTEMPTS_PER_DAY = 3      # dùng chung: lịch 00:05 + gọi bù + bấm tay
+NEWS_RETRY_INTERVAL_SEC = 15 * 60
+NEWS_MANUAL_COOLDOWN_SEC = 30      # chống bấm đúp nút "Đồng bộ ngay"
 _news_feed_lock = threading.Lock()
-_news_feed: dict = {"events": [], "synced_at": 0.0, "status": "Chưa đồng bộ", "ok": False}
-_news_last_attempt = 0.0
+_news_feed: dict = {
+    "events": [], "synced_at": 0.0, "status": "Chưa đồng bộ",
+    "ok": False, "source": "Finance Calendar",
+    "attribution": FC_ATTRIBUTION, "window_from": None, "window_to": None,
+}
 _news_stop = threading.Event()
 
 
 def _symbol_currencies(symbol: str | None) -> set[str] | None:
-    """EURUSD -> {EUR, USD}; XAUUSD -> {XAU, USD}. Không đoán được (US30, NAS100...) thì None = áp mọi tin."""
+    """EURUSD -> {EUR, USD}; XAUUSD -> {XAU, USD}; mã không nhận dạng thì áp mọi tin."""
     if not symbol:
         return None
     letters = re.sub(r"[^A-Za-z0-9]", "", symbol).upper()
@@ -511,112 +517,191 @@ def _auto_news_events(settings_dict: dict, symbol: str | None) -> list[dict]:
     with _news_feed_lock:
         feed = list(_news_feed["events"])
     return [
-        {"time": e["ts"], "title": e["title"], "currency": e["currency"]}
+        {"time": int(e["ts"]), "title": e["title"], "currency": e["currency"]}
         for e in feed
-        if e["impact"] in allowed and (currencies is None or e["currency"] in currencies)
+        if e.get("ts") is not None
+        and e["impact"] in allowed
+        and (currencies is None or e["currency"] in currencies)
     ]
 
 
+def _finance_calendar_currency(country: object) -> str:
+    code = str(country or "").strip().upper()
+    mapping = {
+        "US": "USD", "GB": "GBP", "UK": "GBP", "EU": "EUR",
+        "DE": "EUR", "FR": "EUR", "IT": "EUR", "ES": "EUR",
+        "JP": "JPY", "CA": "CAD", "AU": "AUD", "NZ": "NZD",
+        "CH": "CHF", "CN": "CNY", "HK": "HKD", "NO": "NOK",
+        "SE": "SEK", "IN": "INR", "KR": "KRW", "MY": "MYR",
+    }
+    return mapping.get(code, code if len(code) == 3 else "")
+
+
 def _parse_news_feed(raw: object) -> list[dict]:
+    rows = raw.get("events", []) if isinstance(raw, dict) else raw
     out: list[dict] = []
-    if not isinstance(raw, list):
+    if not isinstance(rows, list):
         return out
-    for ev in raw:
+    for ev in rows:
         if not isinstance(ev, dict):
             continue
         impact = str(ev.get("impact") or "").strip().title()
-        currency = str(ev.get("country") or ev.get("currency") or "").strip().upper()
-        ts = _parse_news_timestamp(ev.get("date"))
-        if impact not in ("High", "Medium") or ts is None:
+        if impact != "High":
             continue
-        if len(currency) != 3 or currency == "ALL":
+        currency = _finance_calendar_currency(ev.get("country") or ev.get("currency"))
+        if not currency:
+            continue
+        release_at = ev.get("release_at_utc")
+        ts = _parse_news_timestamp(release_at) if release_at else None
+        # Finance Calendar có thể trả lịch chỉ có ngày; tuyệt đối không tự gán 00:00.
+        date_only = str(ev.get("date") or "").strip()
+        if ts is None and not date_only:
             continue
         out.append({
-            "ts": ts, "currency": currency, "impact": impact,
-            "title": str(ev.get("title") or "News").strip()[:80],
+            "id": str(ev.get("id") or ev.get("series_code") or ""),
+            "ts": ts,
+            "date": date_only,
+            "currency": currency,
+            "impact": impact,
+            "title": str(ev.get("name") or ev.get("title") or "Economic event").strip()[:120],
+            "time_precision": ev.get("time_precision"),
+            "all_day": bool(ev.get("all_day")),
+            "source_url": ev.get("source_url") or ev.get("url"),
         })
-    return out
+    out.sort(key=lambda e: (e["ts"] if e["ts"] is not None else float("inf"), e["date"], e["title"]))
+    return out[:20]
 
 
-def _fetch_news_url(url: str):
-    request = Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; ForexAI/1.0)", "Accept": "application/json"})
-    with urlopen(request, timeout=10) as response:
-        return json.loads(response.read(2_000_000).decode("utf-8"))
+def _fetch_finance_calendar(from_date: str, to_date: str) -> dict:
+    if not FC_API_KEY:
+        raise RuntimeError("Thiếu biến môi trường FC_API_KEY trên Render")
+    from urllib.parse import urlencode
+    # Free Developer chỉ hỗ trợ country/impact và date narrowing.
+    # Lấy tối đa 20 sự kiện; lọc currency và đổi timezone ở phía server.
+    query = urlencode({
+        "from": from_date,
+        "to": to_date,
+        "impact": "high",
+        "limit": 20,
+    })
+    request = Request(
+        f"{FC_CALENDAR_URL}?{query}",
+        headers={
+            "X-API-Key": FC_API_KEY,
+            "User-Agent": "ForexAI-NewsCalendar/1.0",
+            "Accept": "application/json",
+        },
+    )
+    with urlopen(request, timeout=20) as response:
+        payload = json.loads(response.read(1_000_000).decode("utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+        raise ValueError("Finance Calendar trả dữ liệu không đúng định dạng")
+    return payload
 
 
 def _news_feed_info() -> dict:
     with _news_feed_lock:
-        info = dict(_news_feed)
-        info["count"] = len(info.pop("events"))
+        info = {k: v for k, v in _news_feed.items() if k != "events"}
+        info["count"] = len(_news_feed["events"])
     age = time.time() - info["synced_at"] if info["synced_at"] else None
     info["synced_at_iso"] = datetime.fromtimestamp(info["synced_at"], timezone.utc).isoformat() if info["synced_at"] else None
     info["stale"] = age is None or age > NEWS_STALE_SEC
     return info
 
 
-def sync_news_feed(force: bool = False) -> dict:
-    global _news_last_attempt, _news_blocked_until
-    now = time.time()
-    with _news_feed_lock:
-        if now < _news_blocked_until:
-            mins = int((_news_blocked_until - now) / 60) + 1
-            _news_feed["status"] = f"Nguồn đang giới hạn (429), tự thử lại sau ~{mins} phút (giữ dữ liệu cũ)"
-            return {"ok": False, "skipped": True, "rate_limited": True}
-        if not force and now - _news_last_attempt < NEWS_MIN_GAP_SEC:
-            return {"ok": _news_feed["ok"], "skipped": True}
-        if force and now - _news_last_attempt < 60:
-            return {"ok": _news_feed["ok"], "skipped": True}
-        _news_last_attempt = now
-    events: list[dict] = []
-    errors: list[str] = []
-    week_ok = False
-    limited = False
-    for index, url in enumerate(NEWS_FEED_URLS):
-        # Tuần sau chỉ cần từ thứ 6 trở đi; bớt 1 request để tránh 429
-        if index == 1 and (limited or datetime.now(_GMT7).weekday() < 4):
-            continue
-        if index == 1:
-            time.sleep(3)
-        try:
-            events += _parse_news_feed(_fetch_news_url(url))
-            week_ok = week_ok or index == 0
-        except HTTPError as exc:
-            errors.append(f"HTTP {exc.code}")
-            if exc.code == 429:
-                limited = True
-        except Exception as exc:
-            errors.append(type(exc).__name__)
-    if not week_ok:
-        # Không có tuần hiện tại thì giữ dữ liệu cũ
+def sync_news_feed(mode: str = "scheduled") -> dict:
+    # Tối đa 3 request/ngày GMT+7, tính chung cả gọi bù và lịch 00:05.
+    now_local = datetime.now(_GMT7)
+    local_day = now_local.date().isoformat()
+    if now_local.weekday() >= 5 and mode != "manual":
+        return {"ok": False, "skipped": True, "reason": "weekend"}
+    if mode not in ("scheduled", "backfill", "manual"):
+        return {"ok": False, "skipped": True, "reason": "invalid_mode"}
+    if mode == "scheduled" and (now_local.hour, now_local.minute) < (NEWS_SYNC_HOUR, NEWS_SYNC_MINUTE):
+        return {"ok": False, "skipped": True, "reason": "before_schedule"}
+    if mode == "backfill":
         with _news_feed_lock:
-            _news_feed["ok"] = False
-            if limited:
-                _news_blocked_until = time.time() + NEWS_429_BACKOFF_SEC
-                _news_feed["status"] = "Nguồn trả 429 (giới hạn tần suất), nghỉ 1 giờ rồi tự thử lại (giữ dữ liệu cũ)"
-            else:
-                _news_feed["status"] = "Lỗi đồng bộ: " + (errors[0] if errors else "không rõ") + " (giữ dữ liệu cũ)"
-        return {"ok": False, "error": errors[:2], "rate_limited": limited}
-    seen, unique = set(), []
-    for e in sorted(events, key=lambda x: x["ts"]):
-        key = (e["ts"], e["currency"], e["title"])
-        if key not in seen:
-            seen.add(key)
-            unique.append(e)
-    unique = [e for e in unique if e["ts"] >= now - 2 * 86400]
-    with _news_feed_lock:
-        _news_feed.update(events=unique, synced_at=now, ok=True,
-                          status=f"Đã đồng bộ {len(unique)} tin" + (" (tuần sau chưa có)" if errors else ""))
+            if _news_feed["synced_at"] > 0:
+                return {"ok": True, "skipped": True, "reason": "cache_already_initialized"}
+
+    now_ts = time.time()
+    with db() as conn:
+        row = conn.execute(
+            "SELECT last_attempt_date, attempt_count, last_attempt_ts, last_success_date "
+            "FROM news_sync_state WHERE id=1"
+        ).fetchone()
+        attempts = int(row["attempt_count"] or 0) if row and row["last_attempt_date"] == local_day else 0
+        last_attempt_ts = float(row["last_attempt_ts"] or 0) if row and row["last_attempt_date"] == local_day else 0
+        last_success_date = str(row["last_success_date"] or "") if row else ""
+
+        if attempts >= NEWS_MAX_ATTEMPTS_PER_DAY:
+            return {"ok": False, "skipped": True, "reason": "daily_limit_reached",
+                    "attempts_today": attempts, "max_attempts_per_day": NEWS_MAX_ATTEMPTS_PER_DAY}
+        if mode == "scheduled" and last_success_date == local_day:
+            return {"ok": True, "skipped": True, "reason": "already_synced_today", "attempts_today": attempts}
+        cooldown = NEWS_MANUAL_COOLDOWN_SEC if mode == "manual" else NEWS_RETRY_INTERVAL_SEC
+        if last_attempt_ts and now_ts - last_attempt_ts < cooldown:
+            return {
+                "ok": False, "skipped": True, "reason": "retry_cooldown",
+                "attempts_today": attempts, "max_attempts_per_day": NEWS_MAX_ATTEMPTS_PER_DAY,
+                "retry_in_seconds": int(cooldown - (now_ts - last_attempt_ts)),
+            }
+
+        attempts += 1
+        conn.execute(
+            "INSERT INTO news_sync_state(id,last_attempt_date,attempt_count,last_attempt_ts,last_success_date) "
+            "VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+            "last_attempt_date=excluded.last_attempt_date,attempt_count=excluded.attempt_count,"
+            "last_attempt_ts=excluded.last_attempt_ts",
+            (local_day, attempts, now_ts, last_success_date),
+        )
+    _fs_persist_async("news_quota")   # lưu lượt gọi ngay trước khi gọi API, restart cũng không mất
+
+    local_today = datetime.now(_GMT7).date()
+    from_date = local_today.isoformat()
+    to_date = (local_today + timedelta(days=6)).isoformat()
     try:
+        payload = _fetch_finance_calendar(from_date, to_date)
+        events = _parse_news_feed(payload)
+        now = time.time()
+        with _news_feed_lock:
+            _news_feed.update(
+                events=events,
+                synced_at=now,
+                ok=True,
+                status=f"Finance Calendar: {len(events)} tin High (đỏ)",
+                source="Finance Calendar",
+                attribution=payload.get("attribution") or FC_ATTRIBUTION,
+                window_from=payload.get("from") or from_date,
+                window_to=payload.get("to") or to_date,
+                truncated=bool(payload.get("truncated")),
+                more_on_paid_plans=int(payload.get("more_on_paid_plans") or 0),
+            )
         with db() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO news_feed(id, events_json, synced_at) VALUES(1, ?, ?)",
-                (json.dumps(unique, ensure_ascii=False), now),
+                (json.dumps(events, ensure_ascii=False), now),
             )
-            conn.execute("INSERT INTO events(event_type,message,created_at) VALUES(?,?,?)",
-                         ("news_synced", f"{len(unique)} tin High/Medium", utc_now()))
+            conn.execute("UPDATE news_sync_state SET last_success_date=? WHERE id=1", (local_day,))
+            conn.execute(
+                "INSERT INTO events(event_type,message,created_at) VALUES(?,?,?)",
+                ("news_synced", f"Finance Calendar: {len(events)} tin High (đỏ)", utc_now()),
+            )
+        _fs_persist_async("news")
+        _fs_persist_async("news_quota")   # cập nhật last_success_date
+        return {
+            "ok": True, "count": len(events), "from": from_date, "to": to_date,
+            "mode": mode, "attempts_today": attempts, "max_attempts_per_day": NEWS_MAX_ATTEMPTS_PER_DAY,
+        }
+    except HTTPError as exc:
+        message = f"Finance Calendar HTTP {exc.code}"
     except Exception as exc:
-        print(f"[NEWS] save failed: {type(exc).__name__}")
-    return {"ok": True, "count": len(unique)}
+        message = f"{type(exc).__name__}: {str(exc)[:180]}"
+    with _news_feed_lock:
+        _news_feed["ok"] = False
+        _news_feed["status"] = f"Lỗi đồng bộ: {message} (giữ cache cũ)"
+    print(f"[NEWS] {message}; attempt {attempts}/{NEWS_MAX_ATTEMPTS_PER_DAY} ({mode})")
+    return {"ok": False, "error": message, "mode": mode, "attempts_today": attempts, "max_attempts_per_day": NEWS_MAX_ATTEMPTS_PER_DAY}
 
 
 def _load_news_feed_from_db() -> None:
@@ -627,41 +712,335 @@ def _load_news_feed_from_db() -> None:
             events = json.loads(row["events_json"])
             if isinstance(events, list):
                 with _news_feed_lock:
-                    _news_feed.update(events=events, synced_at=float(row["synced_at"]), ok=True, status="Dữ liệu đã lưu")
+                    _news_feed.update(
+                        events=events,
+                        synced_at=float(row["synced_at"]),
+                        ok=True,
+                        status="Cache Finance Calendar đã lưu",
+                    )
     except Exception as exc:
         print(f"[NEWS] load failed: {type(exc).__name__}")
 
 
 def _news_sync_loop() -> None:
+    # Cache chưa từng có dữ liệu: gọi bù ngay khi server khởi động.
+    # Nếu lỗi, thử lại sau 15 phút; mọi request dùng chung hạn mức 3 lần/ngày.
+    # Khi đã có cache, lịch đồng bộ thường ngày vẫn chạy lúc 00:05 GMT+7.
     _news_stop.wait(5)
     while not _news_stop.is_set():
-        wait = NEWS_SYNC_INTERVAL_SEC
         try:
-            with db() as conn:
-                row = conn.execute("SELECT news_auto_sync_enabled FROM settings WHERE id=1").fetchone()
-            if row and row["news_auto_sync_enabled"]:
+            now_local = datetime.now(_GMT7)
+            if now_local.weekday() < 5:
                 with _news_feed_lock:
-                    fresh = time.time() - _news_feed["synced_at"] < NEWS_SYNC_INTERVAL_SEC
-                result = {"ok": True, "skipped": True} if fresh else sync_news_feed()
-                if result.get("rate_limited"):
-                    wait = NEWS_429_BACKOFF_SEC
-                elif not result.get("ok") and not result.get("skipped"):
-                    wait = NEWS_RETRY_SEC
-            else:
-                wait = 300     # đang tắt: kiểm tra lại công tắc sau 5 phút
+                    needs_backfill = _news_feed["synced_at"] <= 0
+                mode = "backfill" if needs_backfill else "scheduled"
+                if mode == "backfill" or (now_local.hour, now_local.minute) >= (NEWS_SYNC_HOUR, NEWS_SYNC_MINUTE):
+                    result = sync_news_feed(mode=mode)
+                    if result.get("ok") and not result.get("skipped"):
+                        print(
+                            f"[NEWS] {mode} sync ok: {result.get('count')} events "
+                            f"(attempt {result.get('attempts_today')}/{NEWS_MAX_ATTEMPTS_PER_DAY})"
+                        )
         except Exception as exc:
             print(f"[NEWS] sync loop error: {type(exc).__name__}")
-            wait = NEWS_RETRY_SEC
-        _news_stop.wait(wait)
+        _news_stop.wait(30)
 
 
 def _ensure_settings_news_columns(conn: sqlite3.Connection) -> None:
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(settings)").fetchall()}
     if "news_auto_sync_enabled" not in cols:
-        conn.execute("ALTER TABLE settings ADD COLUMN news_auto_sync_enabled INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE settings ADD COLUMN news_auto_sync_enabled INTEGER NOT NULL DEFAULT 1")
     if "news_impact_filter" not in cols:
         conn.execute("ALTER TABLE settings ADD COLUMN news_impact_filter TEXT NOT NULL DEFAULT 'High'")
     conn.execute("CREATE TABLE IF NOT EXISTS news_feed (id INTEGER PRIMARY KEY CHECK (id = 1), events_json TEXT NOT NULL, synced_at REAL NOT NULL)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS news_sync_state ("
+        "id INTEGER PRIMARY KEY CHECK (id = 1), last_attempt_date TEXT NOT NULL, "
+        "attempt_count INTEGER NOT NULL DEFAULT 0, last_attempt_ts REAL NOT NULL DEFAULT 0, "
+        "last_success_date TEXT NOT NULL DEFAULT '')"
+    )
+    state_cols = {row["name"] for row in conn.execute("PRAGMA table_info(news_sync_state)").fetchall()}
+    if "attempt_count" not in state_cols:
+        conn.execute("ALTER TABLE news_sync_state ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")
+    if "last_attempt_ts" not in state_cols:
+        conn.execute("ALTER TABLE news_sync_state ADD COLUMN last_attempt_ts REAL NOT NULL DEFAULT 0")
+    if "last_success_date" not in state_cols:
+        conn.execute("ALTER TABLE news_sync_state ADD COLUMN last_success_date TEXT NOT NULL DEFAULT ''")
+    # Tương thích DB cũ: lần gọi trong hôm nay được tính là 1 attempt.
+    today_local = datetime.now(_GMT7).date().isoformat()
+    conn.execute(
+        "UPDATE news_sync_state SET attempt_count=1 "
+        "WHERE last_attempt_date=? AND attempt_count=0",
+        (today_local,),
+    )
+    cached = conn.execute("SELECT synced_at FROM news_feed WHERE id=1").fetchone()
+    if cached:
+        cached_day = datetime.fromtimestamp(float(cached["synced_at"]), _GMT7).date().isoformat()
+        conn.execute(
+            "UPDATE news_sync_state SET last_success_date=? "
+            "WHERE id=1 AND last_success_date=''",
+            (cached_day,),
+        )
+    
+# ===== Lưu bền vững vào Firestore (đĩa Render bị xoá khi restart) =====
+# Cần: gói firebase-admin trong requirements.txt + biến môi trường Render
+# FIREBASE_SERVICE_ACCOUNT_JSON (nội dung file service account JSON) hoặc GOOGLE_APPLICATION_CREDENTIALS.
+# Admin SDK bỏ qua Firestore rules nên không cần sửa rules; client web không đọc được 2 doc này.
+# - system_data/server_settings : toàn bộ cấu hình trong bảng settings
+# - system_data/server_news     : cache lịch tin Finance Calendar + ngày đồng bộ
+# - system_data/server_news_quota: bộ đếm số lần gọi API tin hôm nay (không mất khi restart)
+# Khởi động: khôi phục từ Firestore. Vận hành: chỉ ghi khi cấu hình đổi hoặc có tin mới.
+FS_COLLECTION = "system_data"
+FS_SETTINGS_DOC = "server_settings"
+FS_NEWS_DOC = "server_news"
+FS_NEWS_QUOTA_DOC = "server_news_quota"   # bộ đếm lượt gọi API tin trong ngày (GMT+7)
+FS_READ_TIMEOUT = 15
+_fs_lock = threading.Lock()
+_fs_write_lock = threading.Lock()
+_fs_client = None
+_fs_unavailable = False
+_fs_saved_hash: dict[str, str] = {}
+_SETTINGS_HASH_IGNORE = {"updated_at", "updated_by"}
+
+
+def _get_firestore():
+    global _fs_client, _fs_unavailable
+    if _fs_client is not None:
+        return _fs_client
+    if _fs_unavailable:
+        return None
+    with _fs_lock:
+        if _fs_client is not None:
+            return _fs_client
+        if _fs_unavailable:
+            return None
+        raw = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+        if not raw and not os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip():
+            _fs_unavailable = True
+            print("[FIRESTORE] Chưa có FIREBASE_SERVICE_ACCOUNT_JSON: cấu hình/tin sẽ mất khi server restart")
+            return None
+        try:
+            import firebase_admin
+            from firebase_admin import credentials, firestore
+            if not firebase_admin._apps:
+                cred = credentials.Certificate(json.loads(raw)) if raw else credentials.ApplicationDefault()
+                firebase_admin.initialize_app(cred)
+            _fs_client = firestore.client()
+        except Exception as exc:
+            _fs_unavailable = True
+            print(f"[FIRESTORE] Không khởi tạo được: {type(exc).__name__}: {str(exc)[:160]}")
+            return None
+    return _fs_client
+
+
+def _fs_hash(obj: object) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _settings_snapshot(conn: sqlite3.Connection) -> dict:
+    row = conn.execute("SELECT * FROM settings WHERE id=1").fetchone()
+    return {k: row[k] for k in row.keys() if k != "id"} if row else {}
+
+
+def _settings_digest(snap: dict) -> str:
+    return _fs_hash({k: v for k, v in snap.items() if k not in _SETTINGS_HASH_IGNORE})
+
+
+def _news_digest(events: list, synced_at: float) -> str:
+    # Ghi lại khi tin đổi, hoặc khi sang một ngày đồng bộ mới (để lần restart sau không gọi API lại).
+    day = datetime.fromtimestamp(float(synced_at), _GMT7).date().isoformat()
+    return _fs_hash({"events": events, "day": day})
+
+
+def _fs_persist_settings() -> None:
+    client = _get_firestore()
+    if client is None:
+        return
+    with _fs_write_lock:
+        with db() as conn:
+            snap = _settings_snapshot(conn)
+        if not snap:
+            return
+        digest = _settings_digest(snap)
+        if _fs_saved_hash.get("settings") == digest:
+            return
+        try:
+            client.collection(FS_COLLECTION).document(FS_SETTINGS_DOC).set({**snap, "saved_at": utc_now()})
+            _fs_saved_hash["settings"] = digest
+        except Exception as exc:
+            print(f"[FIRESTORE] Lưu cấu hình lỗi: {type(exc).__name__}: {str(exc)[:160]}")
+
+
+def _fs_persist_news() -> None:
+    client = _get_firestore()
+    if client is None:
+        return
+    with _fs_write_lock:
+        with _news_feed_lock:
+            feed = dict(_news_feed)
+        synced_at = float(feed.get("synced_at") or 0)
+        if synced_at <= 0:
+            return
+        events = list(feed.get("events") or [])
+        digest = _news_digest(events, synced_at)
+        if _fs_saved_hash.get("news") == digest:
+            return
+        doc = {
+            "events_json": json.dumps(events, ensure_ascii=False),
+            "synced_at": synced_at,
+            "window_from": feed.get("window_from"),
+            "window_to": feed.get("window_to"),
+            "truncated": bool(feed.get("truncated")),
+            "more_on_paid_plans": int(feed.get("more_on_paid_plans") or 0),
+            "status": str(feed.get("status") or ""),
+            "saved_at": utc_now(),
+        }
+        try:
+            client.collection(FS_COLLECTION).document(FS_NEWS_DOC).set(doc)
+            _fs_saved_hash["news"] = digest
+        except Exception as exc:
+            print(f"[FIRESTORE] Lưu lịch tin lỗi: {type(exc).__name__}: {str(exc)[:160]}")
+
+
+def _fs_persist_news_quota() -> None:
+    """Lưu bộ đếm lượt gọi API tin lên Firestore (ghi mỗi lần có lượt gọi, vài lần/ngày)."""
+    client = _get_firestore()
+    if client is None:
+        return
+    with _fs_write_lock:
+        try:
+            with db() as conn:
+                row = conn.execute(
+                    "SELECT last_attempt_date, attempt_count, last_attempt_ts, last_success_date "
+                    "FROM news_sync_state WHERE id=1"
+                ).fetchone()
+            if not row:
+                return
+            client.collection(FS_COLLECTION).document(FS_NEWS_QUOTA_DOC).set({
+                "last_attempt_date": str(row["last_attempt_date"] or ""),
+                "attempt_count": int(row["attempt_count"] or 0),
+                "last_attempt_ts": float(row["last_attempt_ts"] or 0),
+                "last_success_date": str(row["last_success_date"] or ""),
+                "saved_at": utc_now(),
+            })
+        except Exception as exc:
+            print(f"[FIRESTORE] Lưu bộ đếm tin lỗi: {type(exc).__name__}: {str(exc)[:160]}")
+
+
+def _fs_persist_async(kind: str) -> None:
+    """Ghi nền để request API không phải chờ Firestore."""
+    if _fs_unavailable:
+        return
+    target = {
+        "settings": _fs_persist_settings,
+        "news": _fs_persist_news,
+        "news_quota": _fs_persist_news_quota,
+    }.get(kind, _fs_persist_news)
+    threading.Thread(target=target, name=f"fs-{kind}", daemon=True).start()
+
+
+def _fs_restore_settings(client) -> None:
+    snap = client.collection(FS_COLLECTION).document(FS_SETTINGS_DOC).get(timeout=FS_READ_TIMEOUT)
+    if not snap.exists:
+        # Lần đầu: mặc định bật đồng bộ tin tức rồi lưu cấu hình hiện tại lên Firestore.
+        with db() as conn:
+            conn.execute("UPDATE settings SET news_auto_sync_enabled=1 WHERE id=1")
+        _fs_persist_settings()
+        print("[FIRESTORE] Chưa có cấu hình trên Firestore: đã tạo từ cấu hình hiện tại")
+        return
+    data = snap.to_dict() or {}
+    with db() as conn:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(settings)").fetchall()}
+        updates = {k: v for k, v in data.items() if k in cols and k != "id" and v is not None}
+        if updates:
+            clause = ", ".join(f"{k}=?" for k in updates)
+            conn.execute(f"UPDATE settings SET {clause} WHERE id=1", list(updates.values()))
+        restored = _settings_snapshot(conn)
+    _fs_saved_hash["settings"] = _settings_digest(restored)
+    print(f"[FIRESTORE] Đã khôi phục {len(updates)} mục cấu hình")
+
+
+def _fs_restore_news(client) -> None:
+    snap = client.collection(FS_COLLECTION).document(FS_NEWS_DOC).get(timeout=FS_READ_TIMEOUT)
+    if not snap.exists:
+        return
+    data = snap.to_dict() or {}
+    synced_at = float(data.get("synced_at") or 0)
+    events = json.loads(data.get("events_json") or "[]")
+    if synced_at <= 0 or not isinstance(events, list):
+        return
+    with db() as conn:
+        row = conn.execute("SELECT synced_at FROM news_feed WHERE id=1").fetchone()
+        if row is None or float(row["synced_at"]) < synced_at:
+            conn.execute(
+                "INSERT OR REPLACE INTO news_feed(id, events_json, synced_at) VALUES(1, ?, ?)",
+                (json.dumps(events, ensure_ascii=False), synced_at),
+            )
+            # Có tin của ngày đó rồi thì lịch 00:05 hôm sau mới gọi API, restart không tốn thêm lượt.
+            day = datetime.fromtimestamp(synced_at, _GMT7).date().isoformat()
+            conn.execute(
+                "INSERT INTO news_sync_state(id,last_attempt_date,attempt_count,last_attempt_ts,last_success_date) "
+                "VALUES(1,?,0,0,?) ON CONFLICT(id) DO UPDATE SET last_success_date=excluded.last_success_date "
+                "WHERE news_sync_state.last_success_date < excluded.last_success_date",
+                (day, day),
+            )
+            with _news_feed_lock:
+                _news_feed.update(
+                    window_from=data.get("window_from"),
+                    window_to=data.get("window_to"),
+                    truncated=bool(data.get("truncated")),
+                    more_on_paid_plans=int(data.get("more_on_paid_plans") or 0),
+                )
+            _fs_saved_hash["news"] = _news_digest(events, synced_at)
+            print(f"[FIRESTORE] Đã khôi phục {len(events)} tin")
+
+
+def _fs_restore_news_quota(client) -> None:
+    snap = client.collection(FS_COLLECTION).document(FS_NEWS_QUOTA_DOC).get(timeout=FS_READ_TIMEOUT)
+    if not snap.exists:
+        return
+    data = snap.to_dict() or {}
+    day = str(data.get("last_attempt_date") or "")
+    if not day:
+        return
+    count = int(data.get("attempt_count") or 0)
+    ts = float(data.get("last_attempt_ts") or 0)
+    success = str(data.get("last_success_date") or "")
+    with db() as conn:
+        row = conn.execute(
+            "SELECT last_attempt_date, attempt_count FROM news_sync_state WHERE id=1"
+        ).fetchone()
+        local_day = str(row["last_attempt_date"] or "") if row else ""
+        local_count = int(row["attempt_count"] or 0) if row else 0
+        # Lấy bản mới hơn: ngày muộn hơn, hoặc cùng ngày nhưng đã đếm nhiều lượt hơn.
+        if row is None or day > local_day or (day == local_day and count > local_count):
+            conn.execute(
+                "INSERT INTO news_sync_state(id,last_attempt_date,attempt_count,last_attempt_ts,last_success_date) "
+                "VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "last_attempt_date=excluded.last_attempt_date, attempt_count=excluded.attempt_count, "
+                "last_attempt_ts=excluded.last_attempt_ts, "
+                "last_success_date=CASE WHEN excluded.last_success_date > news_sync_state.last_success_date "
+                "THEN excluded.last_success_date ELSE news_sync_state.last_success_date END",
+                (day, count, ts, success),
+            )
+            print(f"[FIRESTORE] Đã khôi phục bộ đếm tin: {count} lượt ngày {day}")
+        elif success:
+            conn.execute(
+                "UPDATE news_sync_state SET last_success_date=? WHERE id=1 AND last_success_date<?",
+                (success, success),
+            )
+
+
+def _fs_restore_state() -> None:
+    client = _get_firestore()
+    if client is None:
+        return
+    for name, fn in (("cấu hình", _fs_restore_settings), ("lịch tin", _fs_restore_news), ("bộ đếm tin", _fs_restore_news_quota)):
+        try:
+            fn(client)
+        except Exception as exc:
+            print(f"[FIRESTORE] Khôi phục {name} lỗi: {type(exc).__name__}: {str(exc)[:160]}")
 
 
 # Digits của từng mã (MT5 gửi kèm nến)
@@ -763,7 +1142,9 @@ async def lifespan(_app: FastAPI):
         for r in conn.execute("SELECT symbol, MAX(digits) AS digits FROM candles GROUP BY symbol"):
             if r["digits"] is not None:
                 _symbol_digits[r["symbol"]] = int(r["digits"])
+    _fs_restore_state()          # khôi phục cấu hình + lịch tin từ Firestore trước khi phục vụ
     _load_news_feed_from_db()
+    _fs_persist_async("news")     # nếu cache cục bộ mới hơn Firestore thì cập nhật (trùng thì bỏ qua)
     _news_stop.clear()
     threading.Thread(target=_news_sync_loop, name="news-sync", daemon=True).start()
     try:
@@ -1416,12 +1797,45 @@ def _format_account_rows(rows: list[sqlite3.Row]) -> list[dict]:
 
 
 @app.get("/api/settings", dependencies=[Depends(require_key)])
-def get_settings():
+def get_settings(include_auto_news: bool = Query(default=False)):
     with db() as conn:
         row = conn.execute("SELECT * FROM settings WHERE id=1").fetchone()
         if row is None:
             raise HTTPException(status_code=500, detail="Settings chưa khởi tạo")
-        return {"ok": True, "settings": _settings_row_to_dict(row)}
+
+    settings_dict = _settings_row_to_dict(row)
+
+    # MT5 V9 nhận cả tin thủ công và lịch Finance Calendar qua cùng
+    # news_events_json; không cần tạo thêm một luồng polling riêng.
+    raw_manual = settings_dict.get("news_events_json") or "[]"
+    try:
+        manual_events = json.loads(raw_manual) if isinstance(raw_manual, str) else raw_manual
+        if not isinstance(manual_events, list):
+            manual_events = []
+    except Exception:
+        manual_events = []
+
+    merged_events = list(manual_events)
+    if include_auto_news and settings_dict.get("news_auto_sync_enabled"):
+        merged_events.extend(_auto_news_events(settings_dict, symbol=None))
+
+    # Loại bản ghi trùng nếu một sự kiện có mặt ở cả lịch thủ công và tự động.
+    unique_events = []
+    seen_events = set()
+    for event in merged_events:
+        if not isinstance(event, dict):
+            continue
+        event_time = event.get("time") or event.get("timestamp") or event.get("date") or ""
+        currency = str(event.get("currency") or "").strip().upper()
+        title = str(event.get("title") or event.get("name") or event.get("event") or "").strip()
+        key = (str(event_time), currency, title.casefold())
+        if key in seen_events:
+            continue
+        seen_events.add(key)
+        unique_events.append(event)
+
+    settings_dict["news_events_json"] = json.dumps(unique_events, ensure_ascii=False)
+    return {"ok": True, "settings": settings_dict}
 
 
 @app.put("/api/settings", dependencies=[Depends(require_key)])
@@ -1455,6 +1869,7 @@ def update_settings(payload: SettingsIn):
         )
         row = conn.execute("SELECT * FROM settings WHERE id=1").fetchone()
 
+    _fs_persist_async("settings")
     return {"ok": True, "settings": _settings_row_to_dict(row), "updated_at": now}
 
 
@@ -1467,22 +1882,132 @@ def get_news_status():
     return {"ok": True, **status, "feed": _news_feed_info(), "server_time": utc_now()}
 
 
-@app.get("/api/news/feed", dependencies=[Depends(require_key)])
-def get_news_feed():
-    with _news_feed_lock:
-        events = list(_news_feed["events"])
-    now = time.time()
-    upcoming = [
-        {"time": datetime.fromtimestamp(e["ts"], _GMT7).isoformat(timespec="minutes"), **{k: e[k] for k in ("currency", "impact", "title")}}
-        for e in events if e["ts"] >= now - 3600
-    ][:80]
-    return {"ok": True, "feed": _news_feed_info(), "events": upcoming}
+@app.get("/api/news/key-status", dependencies=[Depends(require_key)])
+def get_news_key_status():
+    """Kiểm tra credential và quyền gọi đúng endpoint calendar, không tiết lộ key."""
+    if not FC_API_KEY:
+        return {
+            "ok": False,
+            "configured": False,
+            "provider": "Finance Calendar",
+            "message": "Render chưa nạp biến môi trường FC_API_KEY.",
+        }
+
+    headers = {
+        "X-API-Key": FC_API_KEY,
+        "User-Agent": "ForexAI-NewsCalendar/1.0",
+        "Accept": "application/json",
+    }
+    checked_at = utc_now()
+
+    # Bước 1: kiểm tra key/account; endpoint này không tiêu hao quota lịch.
+    status_request = Request(
+        "https://www.financecalendar.com/wp-json/fc/v1/keys/me",
+        headers=headers,
+    )
+    try:
+        with urlopen(status_request, timeout=15) as response:
+            account = json.loads(response.read(65536).decode("utf-8"))
+            account_http = response.status
+    except HTTPError as exc:
+        raw = exc.read(65536).decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(raw)
+        except Exception:
+            detail = {"message": raw[:2000]}
+        return {
+            "ok": False, "configured": True, "provider": "Finance Calendar",
+            "key_status_http": exc.code, "key_valid": False if exc.code in (401, 403) else None,
+            "provider_error": detail, "checked_at": checked_at,
+        }
+    except Exception as exc:
+        return {
+            "ok": False, "configured": True, "provider": "Finance Calendar",
+            "key_valid": None, "error": f"{type(exc).__name__}: {str(exc)[:500]}",
+            "checked_at": checked_at,
+        }
+
+    # Bước 2: thử đúng endpoint + query mà job đồng bộ đang sử dụng.
+    local_today = datetime.now(_GMT7).date()
+    from_date = local_today.isoformat()
+    to_date = (local_today + timedelta(days=6)).isoformat()
+    from urllib.parse import urlencode
+    # Phải dùng đúng bộ tham số Free Developer; không gửi currency/tz (paid scope).
+    query = urlencode({
+        "from": from_date, "to": to_date,
+        "impact": "high", "limit": 20,
+    })
+    calendar_request = Request(
+        f"{FC_CALENDAR_URL}?{query}",
+        headers=headers,
+    )
+    try:
+        with urlopen(calendar_request, timeout=20) as response:
+            calendar_payload = json.loads(response.read(1_000_000).decode("utf-8"))
+            calendar_check = {
+                "http_status": response.status,
+                "ok": True,
+                "event_count": len(calendar_payload.get("events", [])) if isinstance(calendar_payload, dict) else None,
+                "window_from": from_date,
+                "window_to": to_date,
+            }
+    except HTTPError as exc:
+        raw = exc.read(65536).decode("utf-8", errors="replace")
+        try:
+            provider_error = json.loads(raw)
+        except Exception:
+            provider_error = {"message": raw[:4000]}
+        calendar_check = {
+            "http_status": exc.code,
+            "ok": False,
+            "window_from": from_date,
+            "window_to": to_date,
+            "provider_error": provider_error,
+        }
+    except Exception as exc:
+        calendar_check = {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {str(exc)[:500]}",
+            "window_from": from_date,
+            "window_to": to_date,
+        }
+
+    return {
+        "ok": account_http == 200 and calendar_check.get("ok") is True,
+        "configured": True,
+        "provider": "Finance Calendar",
+        "key_http_status": account_http,
+        "key_valid": True,
+        "account": account,
+        "calendar_check": calendar_check,
+        "checked_at": utc_now(),
+    }
 
 
 @app.post("/api/news/sync", dependencies=[Depends(require_key)])
 def post_news_sync():
-    result = sync_news_feed(force=False)
-    return {"ok": bool(result.get("ok")), "result": result, "feed": _news_feed_info()}
+    """Nút 'Đồng bộ ngay': gọi Finance Calendar thật, chung hạn mức NEWS_MAX_ATTEMPTS_PER_DAY/ngày (GMT+7)."""
+    return sync_news_feed(mode="manual")
+
+
+@app.get("/api/news/cache", dependencies=[Depends(require_key)])
+def get_news_cache():
+    with _news_feed_lock:
+        events = list(_news_feed["events"])
+    display_events = []
+    for event in events:
+        item = {
+            "date": event.get("date"),
+            "time": datetime.fromtimestamp(event["ts"], _GMT7).isoformat(timespec="minutes") if event.get("ts") is not None else None,
+            "currency": event["currency"],
+            "impact": event["impact"],
+            "title": event["title"],
+            "source_url": event.get("source_url"),
+            "time_precision": event.get("time_precision"),
+            "all_day": event.get("all_day", False),
+        }
+        display_events.append(item)
+    return {"ok": True, "feed": _news_feed_info(), "events": display_events}
 
 
 @app.get("/api/settings/commission", dependencies=[Depends(require_key)])
